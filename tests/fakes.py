@@ -39,6 +39,8 @@ def native_autoenable_probe(connection, directory):
     from unittest.mock import patch
     from pathlib import Path
     from tray_windows import WindowsTrayIcon
+    from tray_platform import SingleInstance
+    from uuid import uuid4
     import wetype_audio_tray
     owner = threading.get_ident()
     observations = []
@@ -64,7 +66,9 @@ def native_autoenable_probe(connection, directory):
                 (threading.get_ident() == owner, self._latest_state['enabled']))
             self.stop()
 
+    mutex = SingleInstance(r'Local\WeTypeAudioGuardProbe-' + uuid4().hex)
     with patch('tray_windows.WindowsTrayIcon', ProbeIcon), \
+         patch('wetype_audio_tray.SingleInstance', return_value=mutex), \
          patch('wetype_audio_tray.TrayController', ProbeController), \
          patch('wetype_audio_tray.default_log_dir', lambda: Path(directory)), \
          patch.object(sys, 'argv', ['wetype_audio_tray.py']):

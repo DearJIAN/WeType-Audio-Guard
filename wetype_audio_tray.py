@@ -50,6 +50,22 @@ def build_menu(controller, exit_action):
                 'Diagnostic log action failed')
             show_user_warning('无法查看或复制日志，请检查日志目录。')
 
+    from tray_startup import set_startup, startup_enabled
+
+    def startup_checked(_):
+        try:
+            return startup_enabled()
+        except OSError:
+            return False
+
+    def toggle_startup(icon, entry):
+        try:
+            set_startup(not startup_enabled())
+        except (OSError, ValueError):
+            logging.getLogger('wetype_audio_guard.tray').warning(
+                'Could not change Windows logon startup preference')
+            show_user_warning('无法更改开机启动设置。请检查 Windows 权限和程序路径。')
+
     return pystray.Menu(
         item(lambda _: ('✓ ' if active() else '') + status_text(controller.snapshot()),
              None, enabled=False),
@@ -64,6 +80,7 @@ def build_menu(controller, exit_action):
         item('查看日志', lambda icon, entry: launch_logs(open_diagnostic_logs)),
         item('复制日志', lambda icon, entry: launch_logs(copy_diagnostic_logs)),
         pystray.Menu.SEPARATOR,
+        item('开机自动启动', toggle_startup, checked=startup_checked),
         item('退出', exit_action),
     )
 

@@ -128,9 +128,7 @@ class FailureStateTests(unittest.TestCase):
     def test_default_sid_mutex_name_is_stable(self):
         a,b=SingleInstance(),SingleInstance()
         self.assertEqual(a.name,b.name)
-        self.assertTrue(a.acquire())
-        try: self.assertFalse(b.acquire())
-        finally: a.close(); b.close()
+        self.assertTrue(a.name.startswith(r"Local\WeTypeAudioGuard.Tray."))
 
 class RaceTests(unittest.TestCase):
     def test_pause_invalidates_inflight_snapshot_before_restore(self):

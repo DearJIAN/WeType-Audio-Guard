@@ -2,6 +2,10 @@
 
 版本号以仓库 `VERSION`、Git tag 和 GitHub Release 为准。1.1 正式版本使用 `v1.1` 标签；历史版本号保持原样以便追溯。
 
+## Unreleased / 尚未发布
+
+- 托盘新增可勾选的“开机自动启动”。启用后，Windows 在当前用户登录时运行工具。
+
 ## Post-release documentation / v1.1 发布后文档维护（2026-11-03）
 
 - SignPath Foundation 免费开源代码签名申请已提交，尚未获批；新增公开代码签名政策、隐私政策、下载页和申请状态说明。
