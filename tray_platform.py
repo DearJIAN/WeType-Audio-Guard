@@ -8,6 +8,23 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import sys
+import time
+
+
+if sys.platform == 'win32':
+    _query_awake_time = ctypes.WinDLL('kernel32').QueryUnbiasedInterruptTime
+    _query_awake_time.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
+    _query_awake_time.restype = wintypes.BOOL
+
+
+def awake_time():
+    """Watchdog clock that excludes Windows sleep and hibernation."""
+    if sys.platform != 'win32':
+        return time.monotonic()
+    ticks = ctypes.c_ulonglong()
+    if not _query_awake_time(ctypes.byref(ticks)):
+        raise OSError('Could not read Windows awake time')
+    return ticks.value / 10_000_000
 
 
 def _user_identity():

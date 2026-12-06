@@ -2,7 +2,11 @@
 
 [README 中文说明](README.md) · [Changes](CHANGELOG.md) · [Privacy policy](PRIVACY.md)
 
-## Official download: WeType Audio Guard v1.1
+## Current Windows x64 download
+
+[GitHub Releases](https://github.com/DearJIAN/WeType-Audio-Guard/releases/latest) provides the standalone EXE and a ZIP with the same EXE, usage instructions, and license notices. Version 1.2 adds automatic audio worker recovery after a crash or heartbeat timeout.
+
+## Previous release: WeType Audio Guard v1.1
 
 WeType Audio Guard is a free and open-source Windows 10/11 x64 utility that attempts to restore application playback sessions unexpectedly muted by WeType voice dictation.
 

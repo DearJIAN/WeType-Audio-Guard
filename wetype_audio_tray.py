@@ -19,6 +19,8 @@ ERRORS = {
 
 
 def status_text(state):
+    if state['error'] == 'worker-recovering':
+        return '音频进程中断，正在自动恢复'
     if state['pending']:
         return '正在启用保护' if state['enabled'] else '正在暂停中（等待音频确认）'
     if state['error']:
@@ -40,7 +42,8 @@ def build_menu(controller, exit_action):
         return bool(state['enabled']) and not state['pending'] and not state['error']
 
     def actionable():
-        return not controller.snapshot()['pending']
+        state = controller.snapshot()
+        return not state['pending'] or state['error'] == 'worker-recovering'
 
     def launch_logs(opener):
         try:

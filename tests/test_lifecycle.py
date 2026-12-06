@@ -60,13 +60,21 @@ class LifecycleTests(unittest.TestCase):
         c.close()
         self.assertLess(time.monotonic() - start, 4)
         self.assertNotIn(pid, [p.pid for p in mp.active_children()])
-    def test_hung_audio_watchdog_pauses_and_reaps_child(self):
+    def test_hung_audio_watchdog_restarts_and_accepts_pause(self):
         c = self.make(HungAudio)
         c.set_enabled(True)
-        wait_for(lambda: c.snapshot()['error'] == 'worker-stopped')
-        wait_for(lambda: not c._thread.is_alive())
+        wait_for(lambda: c._process is not None)
+        pid = c._process.pid
+        wait_for(lambda: c.snapshot()['error'] == 'worker-recovering')
+        self.assertTrue(c.snapshot()['enabled'])
+        self.assertFalse(c.snapshot()['ready'])
+        c.set_enabled(False)
+        wait_for(lambda: not c.snapshot()['pending'])
         self.assertFalse(c.snapshot()['enabled'])
-        self.assertIsNone(c._process)
+        self.assertEqual(c.snapshot()['error'], '')
+        self.assertTrue(c._thread.is_alive())
+        self.assertNotEqual(c._process.pid, pid)
+        self.assertNotIn(pid, [p.pid for p in mp.active_children()])
     def test_audio_errors_keep_ui_responsive(self):
         c = self.make(BrokenAudio)
         c.set_enabled(True)
@@ -113,17 +121,53 @@ class PlatformTests(unittest.TestCase):
                     handler.close(); logger.removeHandler(handler)
 
 class FailureStateTests(unittest.TestCase):
-    def test_dead_worker_cannot_be_reenabled_and_final_status_notifies_ui(self):
-        updates=[]
-        c=TrayController(factory=HungAudio,interval=.02,timeout=.4,conflict_check=lambda:False)
+    def test_dead_enabled_worker_recovers_with_fresh_baseline(self):
+        from functools import partial
+        from tests.fakes import SharedAudio
+
+        ctx = mp.get_context('spawn')
+        recording, muted, calls = (ctx.Value('i', 0) for _ in range(3))
+        block, entered, release = (ctx.Event() for _ in range(3))
+        factory = partial(SharedAudio, recording, muted, block, entered, release, calls)
+        updates = []
+        c = TrayController(factory=factory, interval=.02, timeout=2, conflict_check=lambda: False)
         self.addCleanup(c.close)
-        c.on_update=lambda state: updates.append(state)
-        c.start(); c.set_enabled(True)
-        wait_for(lambda:not c._thread.is_alive())
-        self.assertTrue(any(s['error']=='worker-stopped' and not s['enabled'] for s in updates))
+        c.on_update = updates.append
+        c.start()
         c.set_enabled(True)
+        wait_for(lambda: c.snapshot()['ready'])
+        current = c._process
+        recording.value = 1
+        wait_for(lambda: c.snapshot()['recording'])
+        muted.value = 1
+        wait_for(lambda: c.snapshot()['restored'] == 1)
+        current.terminate()
+        wait_for(lambda: c.snapshot()['recording'] and not c.snapshot()['pending']
+                 and c._process is not current)
+        self.assertTrue(c.snapshot()['enabled'])
+        self.assertFalse(c.snapshot()['ready'])
+        self.assertEqual(calls.value, 1)
+        self.assertEqual(c.snapshot()['restored'], 1)
+        self.assertTrue(any(s['error'] == 'worker-recovering' for s in updates))
+
+        muted.value = recording.value = 0
+        wait_for(lambda: c.snapshot()['ready'])
+        recording.value = muted.value = 1
+        wait_for(lambda: c.snapshot()['restored'] == 2)
+        self.assertEqual(calls.value, 2)
+
+    def test_dead_paused_worker_stays_paused(self):
+        c = TrayController(factory=HungAudio, interval=.02, timeout=2, conflict_check=lambda: False)
+        self.addCleanup(c.close)
+        c.start()
+        wait_for(lambda: c._process is not None)
+        current = c._process
+        current.terminate()
+        wait_for(lambda: c.snapshot()['error'] == 'worker-recovering')
+        wait_for(lambda: not c.snapshot()['pending'])
+        self.assertIsNot(c._process, current)
         self.assertFalse(c.snapshot()['enabled'])
-        self.assertFalse(c.snapshot()['pending'])
+        self.assertIsNone(c.snapshot()['recording'])
 
     def test_default_sid_mutex_name_is_stable(self):
         a,b=SingleInstance(),SingleInstance()
@@ -188,6 +232,32 @@ class StatusNotificationTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class SlowAudioWatchdogTests(unittest.TestCase):
+    def test_sleep_does_not_consume_heartbeat_timeout(self):
+        from functools import partial
+        from tests.fakes import SharedAudio
+
+        ctx = mp.get_context('spawn')
+        recording, muted, calls = (ctx.Value('i', 0) for _ in range(3))
+        block, entered, release = (ctx.Event() for _ in range(3))
+        factory = partial(SharedAudio, recording, muted, block, entered, release, calls)
+        with patch('tray_runtime.awake_time', return_value=100):
+            c = TrayController(factory=factory, interval=.02, timeout=.8,
+                               conflict_check=lambda: False)
+            try:
+                c.start()
+                c.set_enabled(True)
+                wait_for(lambda: c.snapshot()['ready'])
+                current = c._process
+                block.set()
+                self.assertTrue(entered.wait(3))
+                time.sleep(1.1)
+                self.assertIs(c._process, current)
+                self.assertTrue(c.snapshot()['ready'])
+                self.assertEqual(c.snapshot()['error'], '')
+            finally:
+                release.set()
+                c.close()
+
     def test_default_watchdog_allows_realistic_slow_but_live_scans(self):
         # Previous default 3.0s incorrectly terminated a responsive worker.
         c = TrayController(factory=SlowAudio, interval=.02,

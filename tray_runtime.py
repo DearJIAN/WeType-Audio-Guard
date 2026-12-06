@@ -6,9 +6,9 @@ import gc
 import io
 import logging
 import multiprocessing as mp
-import queue
 import threading
 import time
+from tray_platform import awake_time
 from wetype_audio_guard import GuardPolicy, WindowsAudio
 
 LOG = logging.getLogger('wetype_audio_guard.tray')
@@ -274,11 +274,11 @@ class TrayController:
         self.factory, self.interval, self.timeout, self.log_dir = factory, interval, timeout, log_dir
         self.conflict_check = conflict_check or cli_protect_running
         self._lock = threading.Lock()
-        self._commands = queue.Queue()
         self._closing = threading.Event()
         self._thread = None
         self._process = None
         self._revision = 0
+        self._desired_enabled = False
         self._state = dict(enabled=False, recording=None, restored=0, error='',
                            ready=False, pending=False)
         self._stopped = False
@@ -305,8 +305,9 @@ class TrayController:
             if self._closing.is_set() or self._failed.is_set():
                 return
             self._revision += 1
-            self._state.update(enabled=bool(enabled), pending=True, ready=False, recording=None)
-            self._commands.put((self._revision, bool(enabled)))
+            self._desired_enabled = bool(enabled)
+            self._state.update(enabled=self._desired_enabled, pending=True,
+                               ready=False, recording=None)
         LOG.info('Protection %s requested', 'enable' if enabled else 'pause')
 
     def _notify_if_changed(self):
@@ -336,78 +337,96 @@ class TrayController:
             process.join()
         process.close()
 
+    def _run_worker(self, context):
+        process = None
+        with self._lock:
+            restored_before = self._state['restored']
+        connection, child = context.Pipe()
+        with connection, child:
+            try:
+                process = context.Process(target=_audio_child,
+                    args=(child, self.factory, self.interval, self.log_dir),
+                    name='WeTypeAudioWorker')
+                process.start()
+                child.close()
+                self._process = process
+                last_reply = awake_time()
+                sent_revision = 0
+                while not self._closing.is_set():
+                    with self._lock:
+                        revision, enabled = self._revision, self._desired_enabled
+                    if revision != sent_revision:
+                        blocked = enabled and self.conflict_check()
+                        with self._lock:
+                            if revision != self._revision or self._closing.is_set():
+                                continue
+                            if blocked:
+                                self._desired_enabled = False
+                                self._state.update(enabled=False, error='cli-conflict')
+                            connection.send(('set', revision, enabled and not blocked))
+                        sent_revision = revision
+                    while connection.poll():
+                        revision, state = connection.recv()
+                        last_reply = awake_time()
+                        with self._lock:
+                            if revision == self._revision:
+                                if self._state['error'] == 'cli-conflict' and not state['enabled']:
+                                    state['error'] = 'cli-conflict'
+                                if self._state['error'] == 'worker-recovering':
+                                    LOG.info('Audio worker recovered')
+                                state['restored'] += restored_before
+                                self._state.update(state, pending=False)
+                    if not process.is_alive():
+                        raise RuntimeError(f'Audio worker exited with code {process.exitcode}')
+                    elapsed = awake_time() - last_reply
+                    if elapsed > self.timeout:
+                        raise TimeoutError(f'Audio worker heartbeat late: {elapsed:.2f}s')
+                    self._notify_if_changed()
+                    self._closing.wait(.03)
+            finally:
+                if process is not None and process.pid is not None:
+                    if self._closing.is_set():
+                        with contextlib.suppress(OSError, EOFError):
+                            connection.send(('stop', 0, False))
+                            process.join(self.timeout)
+                    self._process = None
+                    self._reap(process)
+
     def _supervise(self):
         context = mp.get_context('spawn')
-        connection = None
-        process = None
-        last_reply = time.monotonic()
+        retry_delay = .5
         try:
             if self.conflict_check():
                 with self._lock:
                     self._state['error'] = 'cli-conflict'
                 LOG.warning('CLI protection conflict or process inspection unavailable')
             while not self._closing.is_set():
-                if process is None:
-                    parent, child = context.Pipe()
-                    process = context.Process(target=_audio_child,
-                        args=(child, self.factory, self.interval, self.log_dir), name='WeTypeAudioWorker')
-                    process.start()
-                    child.close()
-                    connection = parent
-                    self._process = process
-                    last_reply = time.monotonic()
-                latest = None
-                while True:
-                    try:
-                        latest = self._commands.get_nowait()
-                    except queue.Empty:
+                started = awake_time()
+                try:
+                    self._run_worker(context)
+                except (OSError, EOFError, RuntimeError) as exc:
+                    if self._closing.is_set():
                         break
-                if latest is not None:
-                    revision, enabled = latest
-                    if enabled and self.conflict_check():
-                        enabled = False
-                        with self._lock:
-                            self._state.update(enabled=False, error='cli-conflict')
-                    connection.send(('set', revision, enabled))
-                while connection.poll():
-                    revision, state = connection.recv()
-                    last_reply = time.monotonic()
-                    with self._lock:
-                        if revision == self._revision:
-                            # Preserve a parent-side conflict warning on pause ack.
-                            if self._state['error'] == 'cli-conflict' and not state['enabled']:
-                                state['error'] = 'cli-conflict'
-                            self._state.update(state, pending=False)
-                # Real Windows Core Audio enumeration may take several seconds
-                # during WeType's session transitions. Do not confuse a slow
-                # but functioning COM operation with a dead worker.
-                if not process.is_alive():
-                    LOG.error('Audio worker exited; exit code=%s', process.exitcode)
-                    raise RuntimeError('Audio worker exited')
-                elapsed = time.monotonic() - last_reply
-                if elapsed > self.timeout:
-                    LOG.error('Audio worker heartbeat late: %.2fs (limit %.1fs)',
-                              elapsed, self.timeout)
-                    raise TimeoutError('Audio worker heartbeat expired')
+                    if awake_time() - started >= 30:
+                        retry_delay = .5
+                    reason = str(exc) if isinstance(exc, TimeoutError) else type(exc).__name__
+                    LOG.warning('Audio worker unavailable (%s); retrying in %.1fs',
+                                reason, retry_delay)
+                else:
+                    break
+                with self._lock:
+                    self._state.update(pending=True, ready=False, recording=None,
+                                       error='worker-recovering')
                 self._notify_if_changed()
-                self._closing.wait(.03)
+                self._closing.wait(retry_delay)
+                retry_delay = min(retry_delay * 2, 8)
         except Exception:
             self._failed.set()
             with self._lock:
                 self._state.update(pending=True, ready=False,
                                    recording=None, error='worker-stopped')
-            LOG.error('Audio worker stopped or timed out; restart tray to retry')
+            LOG.error('Audio worker supervisor stopped; restart tray to retry')
         finally:
-            if connection:
-                try:
-                    connection.send(('stop', 0, False))
-                    if process and not self._failed.is_set():
-                        process.join(self.timeout)
-                except (OSError, EOFError):
-                    pass
-                connection.close()
-            self._reap(process)
-            self._process = None
             with self._lock:
                 self._state.update(enabled=False, pending=False, ready=False, recording=None)
             self._notify_if_changed()
