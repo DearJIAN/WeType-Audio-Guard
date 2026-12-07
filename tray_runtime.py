@@ -7,6 +7,7 @@ import gc
 import io
 import logging
 import multiprocessing as mp
+import sys
 import threading
 import time
 from tray_platform import awake_time
@@ -14,6 +15,12 @@ from wetype_audio_guard import GuardPolicy, WindowsAudio
 
 LOG = logging.getLogger('wetype_audio_guard.tray')
 LOG.addHandler(logging.NullHandler())
+MEETING_MUTE_LOOKBACK = .32
+EMPTY_EVENT_CONTEXT = '{00000000-0000-0000-0000-000000000000}'
+
+
+def _is_meeting(item):
+    return item.label.casefold().startswith('wemeetapp.exe (')
 
 
 class GuardEngine:
@@ -26,6 +33,7 @@ class GuardEngine:
         self.policy = GuardPolicy(per_session_baseline=True)
         self.topology = None
         self._reported_playback = None
+        self._meeting_unmuted = {}
         # Expensive CLI process inspection belongs to the supervisor at enable-time,
         # never to the latency-sensitive audio restoration loop.
         self._last_error = None
@@ -37,6 +45,7 @@ class GuardEngine:
         self.policy = GuardPolicy(per_session_baseline=True)
         self.topology = None
         self._reported_playback = None
+        self._meeting_unmuted.clear()
         self._pending_readback.clear()
 
     def set_enabled(self, enabled):
@@ -60,6 +69,23 @@ class GuardEngine:
                     restored=self.restored, error=self.error,
                     ready=bool(self.policy.baseline))
 
+    def _meeting_skip_reason(self, item, now):
+        event = item.mute_event() if item.mute_event else None
+        if event is None:
+            return 'mute-event-unavailable'
+        changed, untagged = event
+        if not untagged:
+            return 'tagged-mute-preserved'
+        if not 0 <= now - changed <= MEETING_MUTE_LOOKBACK:
+            return 'mute-event-too-old'
+        if (self.policy.baseline[item.key] is False and
+                self.policy.active_since <= changed):
+            return None
+        unmuted = self._meeting_unmuted.get(item.key)
+        if unmuted is None or not 0 <= changed - unmuted <= MEETING_MUTE_LOOKBACK:
+            return 'no-recent-unmuted-state'
+        return None
+
     def _log_playback_state(self, items, candidates, now):
         """Report changed counts, with no session identities or extra audio calls."""
         selected = {item.key for item in candidates}
@@ -67,7 +93,7 @@ class GuardEngine:
         for key, item in items.items():
             if key.startswith('endpoint:'):
                 group = 'output'
-            elif item.label.casefold().startswith('wemeetapp.exe ('):
+            elif _is_meeting(item):
                 group = 'meeting'
             else:
                 group = 'other'
@@ -77,10 +103,12 @@ class GuardEngine:
                 reason = 'selected'
             elif key not in self.policy.baseline:
                 reason = 'no-baseline'
-            elif self.policy.baseline[key]:
-                reason = 'already-muted-before-dictation'
             elif key in self.policy.attempted:
                 reason = 'still-or-again-muted'
+            elif group == 'meeting' and (skip := self._meeting_skip_reason(item, now)):
+                reason = skip
+            elif self.policy.baseline[key]:
+                reason = 'already-muted-before-dictation'
             else:
                 reason = 'outside-window'
             counts[group, reason] += 1
@@ -122,14 +150,28 @@ class GuardEngine:
             if self.topology != topology:
                 self.reset()
                 self.topology = topology
-            candidates = self.policy.tick(recording, items, now)
+            now += scan_seconds
+            for key in self._meeting_unmuted.keys() - items.keys():
+                del self._meeting_unmuted[key]
+
+            def mute_allowed(item, baseline_muted):
+                if _is_meeting(item):
+                    return self._meeting_skip_reason(item, now) is None
+                return not baseline_muted
+
+            candidates = self.policy.tick(recording, items, now, mute_allowed=mute_allowed)
             # Keep a failed write visible until idle / a deliberate toggle.
             if not recording:
                 self.error = ''
                 self._reported_playback = None
+                for key, item in items.items():
+                    if _is_meeting(item) and not item.muted and self.policy.baseline.get(key) is False:
+                        self._meeting_unmuted[key] = now
             for item in candidates:
                 if not allowed():
                     break
+                if _is_meeting(item) and self._meeting_skip_reason(item, now):
+                    continue
                 # No psutil/process enumeration here: it was observed taking
                 # ~2 seconds per candidate on a real Windows desktop.
                 # The supervisor checks for incompatible CLI protection before
@@ -160,13 +202,17 @@ class GuardEngine:
 
 class ComAudio:
     """Own the backend and balance explicit COM initialization on one thread."""
-    def __init__(self):
+    def __init__(self, *, multithreaded=False):
         from comtypes import CoInitialize, CoUninitialize
         self.owner = threading.get_ident()
         self._uninitialize = CoUninitialize
         self.backend = None
         self.initialized = False
-        CoInitialize()
+        if multithreaded:
+            from comtypes import COINIT_MULTITHREADED, CoInitializeEx
+            CoInitializeEx(COINIT_MULTITHREADED)
+        else:
+            CoInitialize()
         self.initialized = True
         try:
             self.backend = StrictWindowsAudio()
@@ -182,6 +228,9 @@ class ComAudio:
     def close(self):
         if threading.get_ident() != self.owner:
             raise RuntimeError('COM owner thread mismatch')
+        close = getattr(self.backend, 'close', None)
+        if close is not None:
+            close()
         self.backend = None
         gc.collect()
         if self.initialized:
@@ -207,6 +256,51 @@ class _CompleteSession:
 
 class StrictWindowsAudio(WindowsAudio):
     """Convert the CLI's partial-enumeration warnings into fail-closed snapshots."""
+    def __init__(self):
+        super().__init__()
+        self._meeting_watches = {}
+
+    def _observe_session(self, session, item):
+        if not _is_meeting(item):
+            return
+        if item.key not in self._meeting_watches:
+            from pycaw.callbacks import AudioSessionEvents
+
+            class MuteEvents(AudioSessionEvents):
+                def __init__(self, muted):
+                    super().__init__()
+                    self.muted = muted
+                    self.last_event = None
+
+                def on_simple_volume_changed(self, new_volume, new_mute, event_context):
+                    if bool(new_mute) != self.muted:
+                        self.muted = bool(new_mute)
+                        untagged = not event_context or str(event_context.contents) == EMPTY_EVENT_CONTEXT
+                        self.last_event = (time.monotonic(), untagged) if self.muted else None
+
+            watch = MuteEvents(item.muted)
+            try:
+                session.register_notification(watch)
+            except Exception:
+                return
+            self._meeting_watches[item.key] = (session, watch)
+        watch = self._meeting_watches[item.key][1]
+        item.mute_event = lambda: watch.last_event
+
+    def _discard_watches(self, keys):
+        for key in keys:
+            session, _ = self._meeting_watches.pop(key)
+            with contextlib.suppress(Exception):
+                session.unregister_notification()
+
+    def playback(self):
+        items = super().playback(self._observe_session)
+        self._discard_watches(self._meeting_watches.keys() - items.keys())
+        return items
+
+    def close(self):
+        self._discard_watches(list(self._meeting_watches))
+
     def _sessions(self, dev):
         obj = dev.Activate(self._mgr_type._iid_, self._clsctx, None)
         manager = obj.QueryInterface(self._mgr_type)
@@ -276,7 +370,11 @@ def _audio_child(connection, factory, interval, log_dir):
                 try:
                     if audio is None:
                         if factory is None:
-                            audio = ComAudio()
+                            # comtypes uses this only for its first import in the
+                            # isolated worker. An MTA receives COM callbacks while
+                            # the owner thread is waiting on the supervisor pipe.
+                            sys.coinit_flags = 0
+                            audio = ComAudio(multithreaded=True)
                         else:
                             audio = factory()
                     engine.poll(audio, time.monotonic(), allowed=lambda: not connection.poll())

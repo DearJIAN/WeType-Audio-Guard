@@ -12,7 +12,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence
+from typing import Callable, Dict, Optional, Sequence
 
 
 @dataclass
@@ -21,6 +21,7 @@ class AudioItem:
     label: str
     muted: bool
     controller: object  # Only used on Windows; SetMute(0, None) when protected.
+    mute_event: Optional[Callable[[], Optional[tuple[float, bool]]]] = None
 
 
 class GuardPolicy:
@@ -42,7 +43,8 @@ class GuardPolicy:
         self.per_session_baseline = per_session_baseline
         self._idle_samples: Dict[str, int] = {}
 
-    def tick(self, recording: bool, items: Dict[str, AudioItem], now: float) -> list[AudioItem]:
+    def tick(self, recording: bool, items: Dict[str, AudioItem], now: float,
+             *, mute_allowed: Optional[Callable[[AudioItem, bool], bool]] = None) -> list[AudioItem]:
         if recording and not self.active:
             self.active = True
             self.active_since = now
@@ -81,8 +83,13 @@ class GuardPolicy:
 
         changes: list[AudioItem] = []
         for key, item in items.items():
-            if (key in self.baseline and self.baseline[key] is False
-                    and item.muted and key not in self.attempted):
+            if key not in self.baseline or not item.muted or key in self.attempted:
+                continue
+            baseline_muted = self.baseline[key]
+            allowed = not baseline_muted
+            if mute_allowed is not None:
+                allowed = mute_allowed(item, baseline_muted)
+            if allowed:
                 self.attempted.add(key)
                 changes.append(item)
         return changes
@@ -172,7 +179,7 @@ class WindowsAudio:
                     return True
         return False
 
-    def playback(self) -> Dict[str, AudioItem]:
+    def playback(self, observe=None) -> Dict[str, AudioItem]:
         items: Dict[str, AudioItem] = {}
         for dev in self._devices(0):
             dev_id = str(dev.GetId())
@@ -191,10 +198,13 @@ class WindowsAudio:
                         identifier = str(session.Identifier)
                     session_key = 'session:' + dev_id + ':' + identifier
                     name = self._process_name(session.ProcessId)
-                    items[session_key] = AudioItem(
+                    item = AudioItem(
                         session_key, f'{name} (PID {session.ProcessId})',
                         bool(volume.GetMute()), volume,
                     )
+                    if observe is not None:
+                        observe(session, item)
+                    items[session_key] = item
                 except Exception as exc:
                     print(f'[WARN] Playback session {index}: {exc}', file=sys.stderr)
         return items

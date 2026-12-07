@@ -90,6 +90,7 @@ class SimulatedComAudio(StrictWindowsAudio):
     def __init__(self):
         self.recording=False; self.lookup=True; self.missing_volume=False
         self._seen={0:[],1:[]}
+        self._meeting_watches={}
         self._mgr_type=types.SimpleNamespace(_iid_='manager')
         self._endpoint_type=types.SimpleNamespace(_iid_='endpoint')
         self._sc_type=object(); self._clsctx=0; self._audio_session=lambda control:control

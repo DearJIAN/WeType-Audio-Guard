@@ -37,7 +37,7 @@ class Audio:
         return self.recording, items, self.topology
 
 
-class EngineTests(unittest.TestCase):
+class EngineFixture(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(GuardEngine, 'GuardEngine is not implemented')
         self.engine = GuardEngine()
@@ -49,6 +49,9 @@ class EngineTests(unittest.TestCase):
     def prime(self):
         self.engine.set_enabled(True)
         for _ in range(3): self.tick()
+
+
+class EngineTests(EngineFixture):
     def test_default_paused_never_writes(self):
         for _ in range(3): self.tick()
         self.audio.recording = self.audio.muted = True
@@ -216,4 +219,62 @@ class PrivacyTests(unittest.TestCase):
             finally:
                 for handler in logger.handlers[:]:
                     handler.close(); logger.removeHandler(handler)
+
+
+class MeetingMuteTests(EngineFixture):
+    def test_recent_untagged_meeting_mute_carries_across_capture_boundary(self):
+        self.audio = MeetingAudio()
+        self.prime()
+        self.audio.muted = True
+        self.audio.event = (self.now + .1, True)
+        self.tick()  # Capturer is still reported idle and the normal baseline becomes muted.
+        self.assertTrue(self.engine.policy.baseline['session:app'])
+        self.audio.recording = True
+        self.tick()
+        self.tick()
+        self.assertEqual(self.audio.control.calls, 1)
+
+    def test_tagged_manual_mute_is_preserved_near_capture_start(self):
+        self.audio = MeetingAudio()
+        self.prime()
+        self.audio.muted = True
+        self.audio.event = (self.now + .1, False)
+        self.tick()
+        self.audio.recording = True
+        self.tick()
+        self.assertEqual(self.audio.control.calls, 0)
+
+    def test_later_untagged_meeting_mute_can_be_restored_inside_normal_window(self):
+        self.audio = MeetingAudio()
+        self.prime()
+        self.audio.recording = True
+        for _ in range(4):
+            self.tick()
+        self.audio.event = (self.now + .1, True)
+        self.audio.muted = True
+        self.tick()
+        self.assertEqual(self.audio.control.calls, 1)
+
+    def test_old_or_missing_event_does_not_authorize_meeting_unmute(self):
+        for event in (None, (0.1, True)):
+            with self.subTest(event=event):
+                self.engine = GuardEngine()
+                self.audio = MeetingAudio()
+                self.audio.event = event
+                self.audio.muted = True
+                self.prime()
+                self.audio.recording = True
+                self.tick()
+                self.assertEqual(self.audio.control.calls, 0)
+
+
+class MeetingAudio(Audio):
+    event = None
+
+    def snapshot(self):
+        recording, items, topology = super().snapshot()
+        item = items['session:app']
+        item.label = 'wemeetapp.exe (PID 123)'
+        item.mute_event = lambda: self.event
+        return recording, items, topology
 
