@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections import Counter
 import gc
 import io
 import logging
@@ -22,9 +23,9 @@ class GuardEngine:
         self.recording = None
         self.restored = 0
         self.error = ''
-        self.policy = GuardPolicy()
+        self.policy = GuardPolicy(per_session_baseline=True)
         self.topology = None
-        self.idle_keys = None
+        self._reported_playback = None
         # Expensive CLI process inspection belongs to the supervisor at enable-time,
         # never to the latency-sensitive audio restoration loop.
         self._last_error = None
@@ -33,9 +34,9 @@ class GuardEngine:
         self._pending_readback = set()
 
     def reset(self):
-        self.policy = GuardPolicy()
+        self.policy = GuardPolicy(per_session_baseline=True)
         self.topology = None
-        self.idle_keys = None
+        self._reported_playback = None
         self._pending_readback.clear()
 
     def set_enabled(self, enabled):
@@ -58,6 +59,37 @@ class GuardEngine:
         return dict(enabled=self.enabled, recording=self.recording,
                     restored=self.restored, error=self.error,
                     ready=bool(self.policy.baseline))
+
+    def _log_playback_state(self, items, candidates, now):
+        """Report changed counts, with no session identities or extra audio calls."""
+        selected = {item.key for item in candidates}
+        counts = Counter()
+        for key, item in items.items():
+            if key.startswith('endpoint:'):
+                group = 'output'
+            elif item.label.casefold().startswith('wemeetapp.exe ('):
+                group = 'meeting'
+            else:
+                group = 'other'
+            if not item.muted:
+                reason = 'unmuted'
+            elif key in selected:
+                reason = 'selected'
+            elif key not in self.policy.baseline:
+                reason = 'no-baseline'
+            elif self.policy.baseline[key]:
+                reason = 'already-muted-before-dictation'
+            elif key in self.policy.attempted:
+                reason = 'still-or-again-muted'
+            else:
+                reason = 'outside-window'
+            counts[group, reason] += 1
+        if counts != self._reported_playback:
+            self._reported_playback = counts
+            summary = ', '.join(f'{group}/{reason}={count}'
+                                for (group, reason), count in sorted(counts.items()))
+            LOG.info('Dictation playback at %.2fs: %s', now - self.policy.active_since,
+                     summary or 'no playback sessions')
 
     def poll(self, audio, now, allowed=lambda: True):
         try:
@@ -90,15 +122,11 @@ class GuardEngine:
             if self.topology != topology:
                 self.reset()
                 self.topology = topology
-            if not recording:
-                keys = frozenset(items)
-                if keys != self.idle_keys:
-                    self.policy = GuardPolicy()
-                    self.idle_keys = keys
             candidates = self.policy.tick(recording, items, now)
             # Keep a failed write visible until idle / a deliberate toggle.
             if not recording:
                 self.error = ''
+                self._reported_playback = None
             for item in candidates:
                 if not allowed():
                     break
@@ -122,6 +150,8 @@ class GuardEngine:
                 except Exception:
                     self.error = 'restore-failed'
                     LOG.warning('Playback restore failed; no retry this recording')
+            if recording:
+                self._log_playback_state(items, candidates, now)
             return self.status()
         except Exception:
             self.fault('snapshot-failed')

@@ -110,10 +110,51 @@ class EngineTests(unittest.TestCase):
         self.tick(); self.now += 3; self.audio.muted = True
         self.tick()
         self.assertEqual(self.audio.control.calls, 0)
-    def test_idle_session_set_change_requires_three_new_polls(self):
+    def test_unrelated_session_change_keeps_existing_baseline(self):
         self.prime(); self.audio.extra = True
         self.tick(); self.audio.recording = self.audio.muted = True
         self.tick()
+        self.assertEqual(self.audio.control.calls, 1)
+        self.assertEqual(self.audio.new.calls, 0)
+
+    def test_reappearing_session_needs_three_new_idle_polls(self):
+        class ChurnAudio(Audio):
+            present = True
+
+            def snapshot(self):
+                recording, items, topology = super().snapshot()
+                if not self.present:
+                    del items['session:app']
+                return recording, items, topology
+
+        self.audio = ChurnAudio()
+        self.prime()
+        self.audio.present = False
+        self.tick()
+        self.audio.present = True
+        self.tick()
+        self.tick()
+        self.audio.recording = self.audio.muted = True
+        self.tick()
+        self.assertEqual(self.audio.control.calls, 0)
+
+    def test_late_mute_is_logged_without_playback_identifiers(self):
+        from unittest.mock import patch
+
+        self.prime()
+        self.audio.recording = True
+        self.tick()
+        self.now += 3
+        self.audio.muted = True
+        with patch('tray_runtime.LOG') as logger:
+            self.tick()
+            self.tick()
+        logger.info.assert_called_once()
+        report = logger.info.call_args.args
+        self.assertIn('other/outside-window=1', report[2])
+        self.assertIn('other/already-muted-before-dictation=1', report[2])
+        self.assertNotIn('app.exe', report[2])
+        self.assertNotIn('PID', report[2])
         self.assertEqual(self.audio.control.calls, 0)
     def test_two_candidate_restores_without_slow_process_enumeration(self):
         # The validated CLI calls SetMute directly. No process scan belongs

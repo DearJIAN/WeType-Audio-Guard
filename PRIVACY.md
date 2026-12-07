@@ -1,6 +1,6 @@
 # Privacy policy | WeType Audio Guard
 
-**Last updated: November 3, 2026. Applies to WeType Audio Guard 1.1.**
+**Last updated: December 7, 2026. Applies to WeType Audio Guard 1.2.1.**
 
 WeType Audio Guard is a locally running Windows audio utility. It does not require an account, does not include telemetry, does not record microphone audio, and does not automatically upload data. This policy describes the utility itself, not the privacy policies of Windows, WeType Input, GitHub, or other programs.
 
@@ -16,7 +16,7 @@ For the single-instance guard, the application derives a local hashed identifier
 
 When protection is active, the program may unmute a previously unmuted Windows application audio session or playback endpoint that became muted during WeType dictation. It does not mute/unmute microphone inputs, change master volume numbers, configure Windows communications, register startup tasks, or modify system services.
 
-Protection is requested automatically each time the program is launched, and the user can pause or exit through the tray. Because an intentional mute during the short recovery window cannot always be distinguished from a WeType-induced mute, the program may occasionally undo an intentional playback mute.
+Protection is requested automatically each time the program is launched, and the user can pause or exit through the tray. Turning on the tray's optional startup setting registers the app to run at Windows sign-in for the current user. Because an intentional mute during the short recovery window cannot always be distinguished from a WeType-induced mute, the program may occasionally undo an intentional playback mute.
 
 ## Diagnostics and local retention
 
@@ -24,7 +24,7 @@ The tray app writes local rotating files under the current user's Windows profil
 
     %LOCALAPPDATA%\WeTypeAudioGuard\logs\
 
-The primary files are audio.log and tray.log. Current logging configuration rotates each file at approximately 1 MiB with up to three backups. Logs contain state changes, elapsed times, restoration counts and sanitized warning/error codes. Session labels, full process IDs, device identifiers, and raw exceptions are not intentionally included in tray logs, but usage timestamps and diagnostic context may still be sensitive.
+The primary files are audio.log and tray.log. Current logging configuration rotates each file at approximately 1 MiB with up to three backups. Logs contain state changes, elapsed times, restoration counts and sanitized warning/error codes. During dictation, logs include aggregate mute and recovery eligibility counts for output devices, Tencent Meeting, and other apps. Session labels, process IDs, device identifiers, and raw exceptions are not intentionally included in tray logs, but usage timestamps and diagnostic context may still be sensitive.
 
 - **View logs:** creates or refreshes a local recent-diagnostics.txt snapshot in the logs directory and opens that snapshot using Windows Notepad.
 - **Copy logs:** places selected recent log text into the Windows clipboard. Other local applications may access the clipboard under applicable Windows behavior.

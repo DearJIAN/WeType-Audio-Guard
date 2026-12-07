@@ -32,13 +32,15 @@ class GuardPolicy:
     pre-muted sessions are never unmuted. No attempts outside voice input.
     """
 
-    def __init__(self, guard_window: float = 2.0):
+    def __init__(self, guard_window: float = 2.0, *, per_session_baseline: bool = False):
         self.guard_window = guard_window
         self.baseline: Dict[str, bool] = {}
         self.active = False
         self.active_since: Optional[float] = None
         self.attempted: set[str] = set()
         self.idle_ticks = 0
+        self.per_session_baseline = per_session_baseline
+        self._idle_samples: Dict[str, int] = {}
 
     def tick(self, recording: bool, items: Dict[str, AudioItem], now: float) -> list[AudioItem]:
         if recording and not self.active:
@@ -46,17 +48,30 @@ class GuardPolicy:
             self.active_since = now
             self.attempted.clear()
             self.idle_ticks = 0
+            self._idle_samples.clear()
         elif not recording and self.active:
             self.active = False
             self.active_since = None
             self.idle_ticks = 0
             self.attempted.clear()
 
+        if self.per_session_baseline:
+            for key in self.baseline.keys() - items.keys():
+                del self.baseline[key]
+
         if not recording:
             # Leave a couple of polls for WeType to restore its own mute states
             # after capture stops; do not learn that transient as a baseline.
             self.idle_ticks += 1
-            if self.idle_ticks >= 3:
+            if self.per_session_baseline:
+                # Session churn must not invalidate other, continuously present sessions.
+                self._idle_samples = {
+                    key: min(3, self._idle_samples.get(key, 0) + 1) for key in items
+                }
+                for key, count in self._idle_samples.items():
+                    if count >= 3:
+                        self.baseline[key] = bool(items[key].muted)
+            elif self.idle_ticks >= 3:
                 self.baseline = {k: bool(item.muted) for k, item in items.items()}
             return []
 
